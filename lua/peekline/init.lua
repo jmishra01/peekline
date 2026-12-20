@@ -239,10 +239,7 @@ end
 
 -- Put a session's results on screen, keeping those of lines that did not run
 local function merge(buf, state, reply)
-  local gone = {}
-  if reply.ran then
-    for line = reply.ran[1], reply.ran[2] do gone[line] = true end
-  end
+  local gone = reply.replaced
   for _, result in ipairs(reply.results) do gone[result.line] = true end
   local kept = vim.tbl_filter(function(result) return not gone[result.line] end, state.results or {})
   state.results = vim.list_extend(kept, reply.results)

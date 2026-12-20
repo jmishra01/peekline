@@ -28,6 +28,7 @@ import time
 import types
 
 RECORD = "__peekline_record__"
+ENTER = "__peekline_enter__"
 KEEP = 4  # results kept per statement, besides the latest one
 MAX_TEXT = 300
 
@@ -103,6 +104,11 @@ class Recorder:
         self.series = {}  # (chunk, line, column, label) -> Series
         self.pending = {}  # place -> output not yet tied to a finished statement
         self.errors = []
+        self.entered = set()  # (chunk, first line, last line) of functions called
+
+    def enter(self, *function):
+        if not getattr(self.local, "quiet", False):
+            self.entered.add(function)
 
     def register(self, code, chunk):
         self.codes.append(code)
@@ -214,7 +220,20 @@ class Instrument(ast.NodeTransformer):
         return node
 
     visit_Module = visit_ClassDef = visit_docstring_owner
-    visit_FunctionDef = visit_AsyncFunctionDef = visit_docstring_owner
+
+    def visit_FunctionDef(self, node):
+        documented = ast.get_docstring(node, clean=False) is not None
+        self.visit_docstring_owner(node)
+        if self.chunk:  # only sessions have results of earlier calls to replace
+            args = [ast.Constant(a) for a in (self.chunk, node.lineno, node.end_lineno)]
+            enter = ast.Expr(ast.Call(ast.Name(ENTER, ast.Load()), args, []))
+            for new in ast.walk(enter):
+                if "lineno" in new._attributes:
+                    ast.copy_location(new, node)
+            node.body.insert(1 if documented else 0, enter)
+        return node
+
+    visit_AsyncFunctionDef = visit_FunctionDef
 
     def visit_Expr(self, node):
         if not (isinstance(node.value, ast.Constant) and node.value.value is Ellipsis):
@@ -308,6 +327,7 @@ class Session:
     def __init__(self, recorder, namespace):
         self.recorder = recorder
         self.namespace = namespace
+        namespace[ENTER] = recorder.enter
         self.started = False
         self.running = False
 
@@ -329,6 +349,7 @@ class Session:
             self.running = False
             self.failed(exc, request)
         reply["results"] = self.recorder.results()
+        reply["entered"] = sorted(self.recorder.entered)
         return reply
 
     def failed(self, exc, request):

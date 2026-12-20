@@ -66,6 +66,8 @@ variables, so slow steps such as loading data run only once.
   part you pick runs.
 - On a function, it loads your latest version, then asks how to call it and
   shows the values inside. Press `<Esc>` to load it without a call.
+- Calling a function again replaces all the results inside it, so they always come
+  from the latest run.
 - With a selection, it runs the selected statements, including ones inside a
   loop or `if`.
 - There is no time limit. `<leader>lc` stops the code and keeps the variables.

@@ -31,11 +31,18 @@ function M.start(command, on_end)
     session.busy, session.interrupted, session.stale = nil, nil, nil
 
     reply.results = M.locate_all(session, reply.results)
-    if reply.ran then
-      local first = M.locate(session, reply.id, reply.ran[1])
-      local last = M.locate(session, reply.id, reply.ran[2])
-      reply.ran = first and last and { first, last } or nil
+    -- Older results to replace: those of the code that ran, and of every
+    -- function that was called, including the lines this call did not reach
+    local replaced = {}
+    local function replace(chunk, first, last)
+      for number = first, last do
+        local now = M.locate(session, chunk, number)
+        if now then replaced[now] = true end
+      end
     end
+    if reply.ran then replace(reply.id, unpack(reply.ran)) end
+    for _, fn in ipairs(reply.entered) do replace(unpack(fn)) end
+    reply.replaced = replaced
     session.reply(reply)
   end
 
