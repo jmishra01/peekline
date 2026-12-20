@@ -4,15 +4,17 @@ local M = {}
 -- Code that was run earlier reports the line numbers it had then. Edits since
 -- are kept in a log, so those lines can be found where they are now.
 
----@class peekline.Session
----@field job vim.SystemObj
+---@class peekline.Log
 ---@field last_id integer
+---@field edits integer[][] {first, last, new_last} per edit, as in nvim_buf_attach
+---@field sent_at table<integer, integer> request id to the number of edits before it
+
+---@class peekline.Session: peekline.Log
+---@field job vim.SystemObj
 ---@field busy? integer id of the request being run
 ---@field reply? fun(reply: table)
 ---@field interrupted? boolean
 ---@field stale? boolean the running request's results are no longer wanted
----@field edits integer[][] {first, last, new_last} per edit, as in nvim_buf_attach
----@field sent_at table<integer, integer> request id to the number of edits before it
 ---@field calls table<string, string> the last call typed for each function
 
 ---@param command string[]
@@ -28,12 +30,7 @@ function M.start(command, on_end)
     reply.stale = session.stale
     session.busy, session.interrupted, session.stale = nil, nil, nil
 
-    local here = {}
-    for _, result in ipairs(reply.results) do
-      result.line = M.locate(session, result.chunk, result.line)
-      if result.line then table.insert(here, result) end
-    end
-    reply.results = here
+    reply.results = M.locate_all(session, reply.results)
     if reply.ran then
       local first = M.locate(session, reply.id, reply.ran[1])
       local last = M.locate(session, reply.id, reply.ran[2])
@@ -99,18 +96,32 @@ function M.edited(session, first, last, new_last)
   table.insert(edits, { first, last, new_last })
 end
 
+-- Where a line is after one edit, or nil if the edit changed or deleted it
+---@return integer?
+function M.shift(line, first, last, new_last)
+  if line > last then return line + new_last - last end
+  if line > first then return nil end
+  return line
+end
+
 -- Where a line of earlier code is now, or nil if it was changed or deleted
 ---@return integer?
-function M.locate(session, chunk, line)
-  for i = (session.sent_at[chunk] or 0) + 1, #session.edits do
-    local first, last, new_last = unpack(session.edits[i])
-    if line > last then
-      line = line + new_last - last
-    elseif line > first then
-      return nil
-    end
+function M.locate(log, chunk, line)
+  for i = (log.sent_at[chunk] or 0) + 1, #log.edits do
+    line = M.shift(line, unpack(log.edits[i]))
+    if not line then return nil end
   end
   return line
+end
+
+-- The results whose lines still exist, with their current line numbers
+function M.locate_all(log, results)
+  local here = {}
+  for _, result in ipairs(results) do
+    local line = M.locate(log, result.chunk, result.line)
+    if line then table.insert(here, vim.tbl_extend("force", result, { line = line })) end
+  end
+  return here
 end
 
 return M

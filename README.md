@@ -79,7 +79,8 @@ variables, so slow steps such as loading data run only once.
 - Runs the buffer as it is on screen, including unsaved changes.
 - Uses the nearest `.venv` above the file, otherwise `python3`.
 - `<leader>lr` stops after 10 seconds and shows what it had so far.
-- Editing the file clears the results, so they are never out of date.
+- Results stay while you edit and move with their line. Changing a line removes
+  only its own result; the others may be out of date until you run again.
 - Shows the first four values of a repeated line, then the latest one.
 - With `eol`, results that don't fit beside the code go below the line.
 

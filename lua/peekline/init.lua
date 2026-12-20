@@ -12,8 +12,9 @@ local ns = vim.api.nvim_create_namespace("peekline")
 local group = vim.api.nvim_create_augroup("peekline", { clear = true })
 
 ---@class peekline.State
----@field edits integer bumped on every edit, so results of older text are dropped
 ---@field job? vim.SystemObj
+---@field log? peekline.Log edits made since the job started
+---@field redraw? boolean a redraw is scheduled
 ---@field auto? boolean run on save
 ---@field results? table[] what is on screen, kept to redraw it in the other position
 ---@field session? peekline.Session the process that runs parts of the file
@@ -31,24 +32,49 @@ end
 
 local function get_state(buf)
   if states[buf] then return states[buf] end
-  local state = { edits = 0 }
+  local state = {}
   states[buf] = state
 
+  -- Results stay while you edit: they move with their line, and only those on
+  -- a line that was itself changed go away
   local function changed(first, last, new_last)
-    state.edits = state.edits + 1
-    state.results = nil
-    clear_marks(buf)
     if state.session then session.edited(state.session, first, last, new_last) end
+    if state.log then session.edited(state.log, first, last, new_last) end
+    if not state.results then return end
+
+    local kept = {}
+    for _, result in ipairs(state.results) do
+      result.line = session.shift(result.line, first, last, new_last)
+      if result.line then table.insert(kept, result) end
+    end
+    local same = #kept == #state.results and last == new_last
+    state.results = kept
+    if same or state.redraw then return end
+    state.redraw = true
+    vim.schedule(function()
+      state.redraw = nil
+      if states[buf] == state and vim.api.nvim_buf_is_loaded(buf) then
+        M.redraw(buf)
+      end
+    end)
   end
-  vim.api.nvim_buf_attach(buf, false, {
-    on_lines = function(_, _, _, first, last, new_last) changed(first, last, new_last) end,
-    on_reload = function() changed(0, math.huge, 0) end,
-    on_detach = function()
-      if state.job then state.job:kill("sigkill") end
-      if state.session then session.close(state.session) end
-      states[buf] = nil
-    end,
-  })
+  local function attach()
+    vim.api.nvim_buf_attach(buf, false, {
+      on_lines = function(_, _, _, first, last, new_last) changed(first, last, new_last) end,
+      on_reload = function() changed(0, math.huge, 0) end,
+      on_detach = vim.schedule_wrap(function()
+        -- `:edit` detaches too, but the buffer lives on
+        if vim.api.nvim_buf_is_loaded(buf) then
+          changed(0, math.huge, 0)
+          return attach()
+        end
+        if state.job then state.job:kill("sigkill") end
+        if state.session then session.close(state.session) end
+        state.session, states[buf] = nil, nil
+      end),
+    })
+  end
+  attach()
   return state
 end
 
@@ -126,6 +152,11 @@ local function render(buf, results)
   end
 end
 
+function M.redraw(buf)
+  local state = states[buf]
+  if state and state.results then render(buf, state.results) else clear_marks(buf) end
+end
+
 local function stop_job(state)
   if state.job then
     state.job:kill("sigkill")
@@ -176,7 +207,7 @@ function M.run(buf)
   state.results = nil
   clear_marks(buf)
   if state.session then session.forget_results(state.session) end
-  local edits = state.edits
+  local log = { last_id = 0, edits = {}, sent_at = {} }
   local path = vim.api.nvim_buf_get_name(buf)
 
   local job
@@ -188,8 +219,8 @@ function M.run(buf)
     }, vim.schedule_wrap(function(out)
       -- Cleared, or started again, since
       if state.job ~= job then return end
-      state.job = nil
-      if state.edits ~= edits or not vim.api.nvim_buf_is_loaded(buf) then return end
+      state.job, state.log = nil, nil
+      if not vim.api.nvim_buf_is_loaded(buf) then return end
 
       local decoded, results = pcall(vim.json.decode, out.stdout or "")
       if not decoded then
@@ -197,14 +228,13 @@ function M.run(buf)
         return notify("Run ended without results: " .. (reason ~= "" and reason or "exit code " .. out.code),
           vim.log.levels.ERROR)
       end
-      state.results = results
-      render(buf, results)
-
+      state.results = session.locate_all(log, results)
+      render(buf, state.results)
       report(results)
     end))
   end)
   if not ok then return notify(err, vim.log.levels.ERROR) end
-  state.job = job
+  state.job, state.log = job, log
 end
 
 -- Put a session's results on screen, keeping those of lines that did not run
