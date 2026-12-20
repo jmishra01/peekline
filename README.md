@@ -50,16 +50,35 @@ Set in Python buffers only.
 
 | Key | Action |
 |---|---|
-| `<leader>lr` | Run the file and show the results |
-| `<leader>lc` | Clear the results, and stop the script if it is running |
+| `<leader>lr` | Run the whole file and show the results |
+| `<leader>ls` | Run only the statement under the cursor, or the selection |
+| `<leader>lR` | Restart the session that `<leader>ls` uses |
+| `<leader>lc` | Clear the results, or stop what is running |
 | `<leader>lp` | Switch between below the line and end of the line |
 | `<leader>la` | Turn run on save on or off for this file |
+
+## Running part of a file
+
+`<leader>ls` runs code in a Python session that stays open and remembers your
+variables, so slow steps such as loading data run only once.
+
+- The first time, everything above the statement runs too. After that, only the
+  part you pick runs.
+- On a function, it loads your latest version, then asks how to call it and
+  shows the values inside. Press `<Esc>` to load it without a call.
+- With a selection, it runs the selected statements, including ones inside a
+  loop or `if`.
+- There is no time limit. `<leader>lc` stops the code and keeps the variables.
+- Variables stay until you restart, even after you change or delete the code
+  that made them. Changes to imported files also need a restart.
+
+`<leader>lr` always starts fresh and does not touch the session.
 
 ## How it behaves
 
 - Runs the buffer as it is on screen, including unsaved changes.
 - Uses the nearest `.venv` above the file, otherwise `python3`.
-- Stops a script after 10 seconds and shows what it had so far.
+- `<leader>lr` stops after 10 seconds and shows what it had so far.
 - Editing the file clears the results, so they are never out of date.
 - Shows the first four values of a repeated line, then the latest one.
 - With `eol`, results that don't fit beside the code go below the line.

@@ -1,4 +1,6 @@
 -- Run the current Python buffer and show each line's result below it as virtual text
+local session = require("peekline.session")
+
 local M = {}
 
 local TIMEOUT = 10 -- seconds
@@ -14,6 +16,7 @@ local group = vim.api.nvim_create_augroup("peekline", { clear = true })
 ---@field job? vim.SystemObj
 ---@field auto? boolean run on save
 ---@field results? table[] what is on screen, kept to redraw it in the other position
+---@field session? peekline.Session the process that runs parts of the file
 
 ---@type table<integer, peekline.State>
 local states = {}
@@ -31,16 +34,18 @@ local function get_state(buf)
   local state = { edits = 0 }
   states[buf] = state
 
-  local function changed()
+  local function changed(first, last, new_last)
     state.edits = state.edits + 1
     state.results = nil
     clear_marks(buf)
+    if state.session then session.edited(state.session, first, last, new_last) end
   end
   vim.api.nvim_buf_attach(buf, false, {
-    on_lines = changed,
-    on_reload = changed,
+    on_lines = function(_, _, _, first, last, new_last) changed(first, last, new_last) end,
+    on_reload = function() changed(0, math.huge, 0) end,
     on_detach = function()
       if state.job then state.job:kill("sigkill") end
+      if state.session then session.close(state.session) end
       states[buf] = nil
     end,
   })
@@ -121,34 +126,63 @@ local function render(buf, results)
   end
 end
 
-function M.clear(buf)
-  buf = buf or vim.api.nvim_get_current_buf()
-  local state = get_state(buf)
+local function stop_job(state)
   if state.job then
     state.job:kill("sigkill")
     state.job = nil
   end
+end
+
+-- Clear the results. While part of the file is running, stop that instead.
+function M.clear(buf)
+  buf = buf or vim.api.nvim_get_current_buf()
+  local state = get_state(buf)
+  if state.session and state.session.busy then
+    if session.interrupt(state.session) then return notify("Stopping…") end
+    state.session = nil
+    return notify("Did not stop, so the session was ended", vim.log.levels.WARN)
+  end
+  stop_job(state)
   state.results = nil
   clear_marks(buf)
 end
 
+local function report(results)
+  local final = results[#results]
+  if not final then
+    notify("Finished, nothing to show")
+  elseif final.error then
+    notify("Stopped at line " .. final.line, vim.log.levels.WARN)
+  end
+end
+
+local function current_source(buf)
+  return table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n") .. "\n"
+end
+
+local function runner_command(path, mode)
+  local runner = vim.api.nvim_get_runtime_file("lua/peekline/runner.py", false)[1]
+  return { find_python(path), runner, path, mode }
+end
+
+-- Run the whole file in a process of its own
 function M.run(buf)
   buf = buf or vim.api.nvim_get_current_buf()
   if vim.bo[buf].filetype ~= "python" then
     return notify("Not a Python file", vim.log.levels.WARN)
   end
-  M.clear(buf)
-
   local state = get_state(buf)
+  stop_job(state)
+  state.results = nil
+  clear_marks(buf)
+  if state.session then session.forget_results(state.session) end
   local edits = state.edits
   local path = vim.api.nvim_buf_get_name(buf)
-  local runner = vim.api.nvim_get_runtime_file("lua/peekline/runner.py", false)[1]
-  local source = table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n") .. "\n"
 
   local job
   local ok, err = pcall(function()
-    job = vim.system({ find_python(path), runner, path, tostring(TIMEOUT) }, {
-      stdin = source,
+    job = vim.system(runner_command(path, tostring(TIMEOUT)), {
+      stdin = current_source(buf),
       -- The runner stops itself; this is for when it is too stuck to do so
       timeout = (TIMEOUT + 2) * 1000,
     }, vim.schedule_wrap(function(out)
@@ -166,16 +200,105 @@ function M.run(buf)
       state.results = results
       render(buf, results)
 
-      local final = results[#results]
-      if not final then
-        notify("Finished, nothing to show")
-      elseif final.error then
-        notify("Stopped at line " .. final.line, vim.log.levels.WARN)
-      end
+      report(results)
     end))
   end)
   if not ok then return notify(err, vim.log.levels.ERROR) end
   state.job = job
+end
+
+-- Put a session's results on screen, keeping those of lines that did not run
+local function merge(buf, state, reply)
+  local gone = {}
+  if reply.ran then
+    for line = reply.ran[1], reply.ran[2] do gone[line] = true end
+  end
+  for _, result in ipairs(reply.results) do gone[result.line] = true end
+  local kept = vim.tbl_filter(function(result) return not gone[result.line] end, state.results or {})
+  state.results = vim.list_extend(kept, reply.results)
+  render(buf, state.results)
+end
+
+local send
+
+-- Ask how to call the function that was just defined, so its lines have values
+local function ask_call(buf, state, fn)
+  local current = state.session
+  local default = current.calls[fn.name] or (fn.name .. (fn.required and "(" or "()"))
+  vim.ui.input({ prompt = ("Call %s(%s): "):format(fn.name, fn.args), default = default }, function(call)
+    if not call or vim.trim(call) == "" or call == fn.name .. "(" then return end
+    if state.session ~= current then return end
+    local line = session.locate(current, fn.chunk, fn.line)
+    if not line then return notify("The function changed, run it again", vim.log.levels.WARN) end
+    current.calls[fn.name] = call
+    send(buf, state, { call = call, line = line })
+  end)
+end
+
+function send(buf, state, request)
+  local current = state.session
+  session.send(current, request, function(reply)
+    if state.session ~= current or not vim.api.nvim_buf_is_loaded(buf) then return end
+    if reply.empty then return notify("No code on this line") end
+    if not reply.stale then merge(buf, state, reply) end
+    local failed = reply.results[#reply.results]
+    if reply["function"] and not (failed and failed.error) then
+      reply["function"].chunk = reply.id
+      return ask_call(buf, state, reply["function"])
+    end
+    report(reply.results)
+  end)
+  vim.defer_fn(function()
+    if state.session == current and current.busy == request.id then
+      notify("Still running. <leader>lc stops it.")
+    end
+  end, TIMEOUT * 1000)
+end
+
+-- Run the statement under the cursor, or the selected lines, in a process that
+-- stays open and remembers variables
+function M.run_part(buf)
+  buf = buf or vim.api.nvim_get_current_buf()
+  if vim.bo[buf].filetype ~= "python" then
+    return notify("Not a Python file", vim.log.levels.WARN)
+  end
+  local first, last = vim.fn.line("."), vim.fn.line(".")
+  local nested = vim.fn.mode():find("^[vV\22]") ~= nil
+  if nested then
+    first = vim.fn.line("v")
+    if first > last then first, last = last, first end
+    vim.api.nvim_feedkeys(vim.keycode("<Esc>"), "nx", false)
+  end
+
+  local state = get_state(buf)
+  if state.session and state.session.busy then
+    return notify("Still running. <leader>lc stops it.", vim.log.levels.WARN)
+  end
+  stop_job(state)
+  if not state.session then
+    local started, result = pcall(session.start, runner_command(vim.api.nvim_buf_get_name(buf), "session"),
+      function(ended, code)
+        if state.session ~= ended then return end
+        state.session = nil
+        notify(("The Python session ended (exit code %d)"):format(code), vim.log.levels.WARN)
+      end)
+    if not started then return notify(result, vim.log.levels.ERROR) end
+    state.session = result
+  end
+  send(buf, state, { source = current_source(buf), start = first, ["end"] = last, nested = nested })
+end
+
+-- Forget all variables; the next M.run_part starts again from the top
+function M.restart(buf)
+  buf = buf or vim.api.nvim_get_current_buf()
+  local state = get_state(buf)
+  if state.session then
+    session.close(state.session)
+    state.session = nil
+  end
+  state.results = nil
+  clear_marks(buf)
+  notify("Session restarted")
 end
 
 function M.toggle_auto(buf)
@@ -206,11 +329,13 @@ function M.setup(opts)
     group = group,
     pattern = "python",
     callback = function(args)
-      local function map(lhs, fn, desc)
-        vim.keymap.set("n", lhs, function() fn(args.buf) end, { buffer = args.buf, desc = desc })
+      local function map(lhs, fn, desc, mode)
+        vim.keymap.set(mode or "n", lhs, function() fn(args.buf) end, { buffer = args.buf, desc = desc })
       end
       map("<leader>lr", M.run, "Python: run, show line results")
-      map("<leader>lc", M.clear, "Python: clear line results")
+      map("<leader>ls", M.run_part, "Python: run this statement or selection", { "n", "x" })
+      map("<leader>lR", M.restart, "Python: restart the session")
+      map("<leader>lc", M.clear, "Python: clear line results, or stop")
       map("<leader>lp", M.toggle_position, "Python: results below / end of line")
       map("<leader>la", M.toggle_auto, "Python: toggle run on save")
     end,

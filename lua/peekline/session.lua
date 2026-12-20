@@ -1,0 +1,116 @@
+-- A Python process that stays open, runs parts of a file and remembers variables
+local M = {}
+
+-- Code that was run earlier reports the line numbers it had then. Edits since
+-- are kept in a log, so those lines can be found where they are now.
+
+---@class peekline.Session
+---@field job vim.SystemObj
+---@field last_id integer
+---@field busy? integer id of the request being run
+---@field reply? fun(reply: table)
+---@field interrupted? boolean
+---@field stale? boolean the running request's results are no longer wanted
+---@field edits integer[][] {first, last, new_last} per edit, as in nvim_buf_attach
+---@field sent_at table<integer, integer> request id to the number of edits before it
+---@field calls table<string, string> the last call typed for each function
+
+---@param command string[]
+---@param on_end fun(session: peekline.Session, code: integer)
+---@return peekline.Session
+function M.start(command, on_end)
+  local session = { last_id = 0, edits = {}, sent_at = {}, calls = {} }
+  local partial = ""
+
+  local function receive(line)
+    local reply = vim.json.decode(line)
+    if reply.id ~= session.busy then return end
+    reply.stale = session.stale
+    session.busy, session.interrupted, session.stale = nil, nil, nil
+
+    local here = {}
+    for _, result in ipairs(reply.results) do
+      result.line = M.locate(session, result.chunk, result.line)
+      if result.line then table.insert(here, result) end
+    end
+    reply.results = here
+    if reply.ran then
+      local first = M.locate(session, reply.id, reply.ran[1])
+      local last = M.locate(session, reply.id, reply.ran[2])
+      reply.ran = first and last and { first, last } or nil
+    end
+    session.reply(reply)
+  end
+
+  session.job = vim.system(command, {
+    stdin = true,
+    stdout = function(_, data)
+      partial = partial .. (data or "")
+      local lines = vim.split(partial, "\n", { plain = true })
+      partial = table.remove(lines)
+      for _, line in ipairs(lines) do
+        vim.schedule(function() receive(line) end)
+      end
+    end,
+  }, vim.schedule_wrap(function(out) on_end(session, out.code) end))
+  return session
+end
+
+---@param session peekline.Session
+---@param request table gets its id here
+---@param on_reply fun(reply: table)
+function M.send(session, request, on_reply)
+  session.last_id = session.last_id + 1
+  request.id = session.last_id
+  session.sent_at[request.id] = #session.edits
+  session.busy, session.reply = request.id, on_reply
+  session.job:write(vim.json.encode(request) .. "\n")
+end
+
+-- Ask the running code to stop. If it was asked before, end the process.
+---@return boolean asked false if the session is gone
+function M.interrupt(session)
+  if session.interrupted then
+    session.job:kill("sigkill")
+    return false
+  end
+  session.interrupted = true
+  session.job:kill("sigint")
+  return true
+end
+
+-- Closing stdin lets the script's files and exit handlers finish
+function M.close(session)
+  session.job:write(nil)
+end
+
+function M.forget_results(session)
+  if session.busy then session.stale = true end
+end
+
+function M.edited(session, first, last, new_last)
+  local edits = session.edits
+  local previous = edits[#edits]
+  -- Typing on one line repeats the same edit
+  local repeated = previous and last == new_last and previous[1] == first
+    and previous[2] == last and previous[3] == new_last
+  local id = session.last_id
+  if repeated and (session.sent_at[id] or 0) < #edits then return end
+  table.insert(edits, { first, last, new_last })
+end
+
+-- Where a line of earlier code is now, or nil if it was changed or deleted
+---@return integer?
+function M.locate(session, chunk, line)
+  for i = (session.sent_at[chunk] or 0) + 1, #session.edits do
+    local first, last, new_last = unpack(session.edits[i])
+    if line > last then
+      line = line + new_last - last
+    elseif line > first then
+      return nil
+    end
+  end
+  return line
+end
+
+return M
